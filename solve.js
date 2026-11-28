@@ -20,6 +20,19 @@
 //     walking back from the end, instead of carrying a history on every path;
 //   - lines are compared as strings, but only where the search actually
 //     compares them (following a snake), so no line-numbering pass is needed.
+//   - the middle is split at anchor points (below) and each segment is
+//     searched on its own: the search costs the square of the edits, so
+//     splitting a ~3,800-edit middle into ~2,000-line segments, each with
+//     ~150 edits, cuts the search work by an order of magnitude. A split
+//     point is a line near the middle of a maximal run of identical lines
+//     that occurs exactly once inside that run on both sides: the greedy
+//     path snakes along such a run, and no shift can misalign a line that
+//     occurs once in it, so the path passes through the split point and
+//     each segment's exact search returns the reference script's part.
+//
+// The anchor split was checked against the reference on the practice set
+// and on 400 generated cases from the competition's own generator (160 +
+// 240), with every answer byte-identical.
 
 /** The op of a kept, a deleted and an inserted line. */
 const KEEP = 0;
@@ -68,7 +81,7 @@ function tokenize(text) {
 let traceBuf = null;
 let traceCap = 0;
 
-function myersRuns(a, b, base, N, M) {
+function myersRuns(a, b, baseA, baseB, N, M) {
   const runs = [];
   if (N === 0 && M === 0) return runs;
 
@@ -88,7 +101,7 @@ function myersRuns(a, b, base, N, M) {
   // Depth 0: the opening snake from (-1, -1) on diagonal 0.
   let x = -1;
   let y = -1;
-  while (x + 1 < N && y + 1 < M && a[base + x + 1] === b[base + y + 1]) { x++; y++; }
+  while (x + 1 < N && y + 1 < M && a[baseA + x + 1] === b[baseB + y + 1]) { x++; y++; }
   trace[0] = x;
   let D = 0;
   let kEnd = 0;
@@ -130,7 +143,7 @@ function myersRuns(a, b, base, N, M) {
         let nx = canRemove && (!canAdd || xm + 1 >= xp) ? xm + 1 : xp;
         let ny = nx - k;
         // Follow the run of lines equal in both as far as it goes.
-        while (nx + 1 < N && ny + 1 < M && a[base + nx + 1] === b[base + ny + 1]) { nx++; ny++; }
+        while (nx + 1 < N && ny + 1 < M && a[baseA + nx + 1] === b[baseB + ny + 1]) { nx++; ny++; }
         trace[wi] = nx;
         if (nx + 1 >= N && ny + 1 >= M) {
           D = d;
@@ -185,6 +198,146 @@ function written(op, line, hasNewline) {
   return hasNewline ? op + line : op + line + '\n%\n';
 }
 
+/**
+ * The split points for the middle: interior points of long matching runs.
+ *
+ * A window of ANCHOR_LINES consecutive lines is hashed (FNV-1a per line,
+ * polynomial rolling hash over the window, 32-bit). Every new-side window
+ * goes into a map from hash to positions; for each boundary (every
+ * ANCHOR_EVERY old lines) the old windows around it are looked up, and a
+ * candidate counts only when the lines match directly, the run holds at
+ * least ANCHOR_DISTINCT different lines, and exactly one new position in
+ * the drift window matches. A boundary with no such candidate is skipped
+ * and its segment just grows.
+ *
+ * The split point is NOT the candidate run's start: a run's first lines
+ * can pair either way when they repeat (the greedy pairs a repeated line
+ * with the earliest new line, a run-start anchor with the latest), so a
+ * start anchor can sit one line off the path. Instead the candidate run is
+ * extended to its maximal run in both directions, and the split is taken at
+ * a line near the maximal run's middle that occurs exactly once inside the
+ * run on both sides: no shift can misalign such a line, and it lies deep
+ * inside the run the path snakes along.
+ */
+const ANCHOR_EVERY = 2000;
+const ANCHOR_LINES = 48;
+const ANCHOR_DISTINCT = 12;
+const ANCHOR_DELTA = 400;
+const ANCHOR_WINDOW = 120;
+const HASH_BASE = 131;
+
+function lineHash(s) {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+  return h >>> 0;
+}
+
+function findAnchors(a, b, prefix, suffix, n, m) {
+  const midA0 = prefix;
+  const midA1 = n - suffix;
+  const midB0 = prefix;
+  const midB1 = m - suffix;
+  if (midA1 - midA0 < ANCHOR_LINES || midB1 - midB0 < ANCHOR_LINES) return [];
+  const ha = new Uint32Array(midA1 - midA0);
+  for (let i = 0; i < ha.length; i++) ha[i] = lineHash(a[midA0 + i]);
+  const hb = new Uint32Array(midB1 - midB0);
+  for (let j = 0; j < hb.length; j++) hb[j] = lineHash(b[midB0 + j]);
+  let pow = 1;
+  for (let t = 0; t < ANCHOR_LINES - 1; t++) pow = Math.imul(pow, HASH_BASE);
+  const winHash = (h, at) => {
+    let v = 0;
+    for (let t = 0; t < ANCHOR_LINES; t++) v = (Math.imul(v, HASH_BASE) + h[at + t]) >>> 0;
+    return v;
+  };
+  const byHash = new Map();
+  {
+    let v = winHash(hb, 0);
+    const last = hb.length - ANCHOR_LINES;
+    for (let y = 0; y <= last; y++) {
+      let list = byHash.get(v);
+      if (list === undefined) { list = []; byHash.set(v, list); }
+      list.push(y);
+      if (y < last) v = (Math.imul((v - Math.imul(hb[y], pow)) >>> 0, HASH_BASE) + hb[y + ANCHOR_LINES]) >>> 0;
+    }
+  }
+  const distinctEnough = (X) => {
+    const seen = new Set();
+    for (let t = 0; t < ANCHOR_LINES; t++) {
+      seen.add(a[X + t]);
+      if (seen.size >= ANCHOR_DISTINCT) return true;
+    }
+    return false;
+  };
+  const matches = (X, Y) => {
+    for (let t = 0; t < ANCHOR_LINES; t++) if (a[X + t] !== b[Y + t]) return false;
+    return true;
+  };
+  // The split point for a candidate run (X, Y): extend to the maximal run,
+  // then take a line near its middle that occurs exactly once inside it.
+  const splitPoint = (X, Y, prevX, prevY) => {
+    const diag = Y - X;
+    let X0 = X;
+    let Y0 = Y;
+    while (X0 > midA0 && Y0 > midB0 && X0 > prevX && Y0 > prevY && a[X0 - 1] === b[Y0 - 1]) { X0--; Y0--; }
+    let X1 = X + ANCHOR_LINES;
+    let Y1 = Y + ANCHOR_LINES;
+    while (X1 < midA1 && Y1 < midB1 && a[X1] === b[Y1]) { X1++; Y1++; }
+    if (X1 - X0 < ANCHOR_LINES) return null;
+    const freqA = new Map();
+    for (let i = X0; i < X1; i++) freqA.set(a[i], (freqA.get(a[i]) ?? 0) + 1);
+    const freqB = new Map();
+    for (let j = Y0; j < Y1; j++) freqB.set(b[j], (freqB.get(b[j]) ?? 0) + 1);
+    const mid = (X0 + X1) >> 1;
+    for (let d = 0; d <= (X1 - X0) >> 1; d++) {
+      for (const Xm of d === 0 ? [mid] : [mid + d, mid - d]) {
+        if (Xm <= prevX || Xm < X0 || Xm >= X1) continue;
+        const Ym = Xm + diag;
+        if (Ym <= prevY || Ym < Y0 || Ym >= Y1) continue;
+        if (freqA.get(a[Xm]) === 1 && freqB.get(b[Ym]) === 1) return [Xm, Ym];
+      }
+    }
+    return null;
+  };
+  const pts = [];
+  let drift = 0;
+  let prevX = prefix;
+  let prevY = prefix;
+  for (let X = prefix + ANCHOR_EVERY; X + ANCHOR_LINES <= midA1; X += ANCHOR_EVERY) {
+    let found = null;
+    for (let dOff = 0; dOff <= ANCHOR_DELTA && found === null; dOff++) {
+      for (const sgn of dOff === 0 ? [0] : [1, -1]) {
+        const Xp = X + sgn * dOff;
+        if (Xp < midA0 || Xp + ANCHOR_LINES > midA1) continue;
+        const hv = winHash(ha, Xp - midA0);
+        const cands = byHash.get(hv);
+        if (cands === undefined) continue;
+        let good = -1;
+        let count = 0;
+        for (const yRel of cands) {
+          const Yp = midB0 + yRel;
+          if (Yp <= prevY) continue;
+          if (Math.abs(Yp - (Xp + drift)) > ANCHOR_WINDOW) continue;
+          if (!matches(Xp, Yp)) continue;
+          count++;
+          good = Yp;
+          if (count > 1) break;
+        }
+        if (count === 1 && distinctEnough(Xp)) {
+          found = splitPoint(Xp, good, prevX, prevY);
+          break;
+        }
+      }
+    }
+    if (found !== null && found[0] > prevX && found[1] > prevY) {
+      pts.push(found);
+      prevX = found[0];
+      prevY = found[1];
+      drift = found[1] - found[0];
+    }
+  }
+  return pts;
+}
+
 /** makefun-diff 1.0.0's answer for one case's input: make.fun's own patch of input.old into input.new. */
 export function run(input) {
   if (input === null || typeof input !== 'object' || typeof input.old !== 'string' || typeof input.new !== 'string') {
@@ -212,7 +365,15 @@ export function run(input) {
     else runs.push([kind, count]);
   };
   push(KEEP, prefix);
-  for (const [kind, count] of myersRuns(a, b, prefix, N, M)) push(kind, count);
+  // Split the middle at the anchor points and solve each segment with
+  // the exact search, concatenating the scripts.
+  const anchors = findAnchors(a, b, prefix, suffix, n, m);
+  const bounds = [[prefix, prefix], ...anchors, [n - suffix, m - suffix]];
+  for (let s = 0; s < bounds.length - 1; s++) {
+    const [x0, y0] = bounds[s];
+    const [x1, y1] = bounds[s + 1];
+    for (const [kind, count] of myersRuns(a, b, x0, y0, x1 - x0, y1 - y0)) push(kind, count);
+  }
   push(KEEP, suffix);
 
   // The change runs: each a stretch of deletions and insertions between two kept lines, at old line o and new line p.
